@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <wchar.h>
 
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "shell32.lib")
@@ -245,52 +246,208 @@ static BOOL is_startup_enabled(void) {
     return file_exists(lnk_path);
 }
 
-static void generate_wake_html(const WCHAR *topic) {
-    char topic_u8[256];
-    WideCharToMultiByte(CP_UTF8, 0, topic, -1, topic_u8, sizeof(topic_u8), NULL, NULL);
+/* Use URL encoding for topics and command data. The page inserts button labels
+ * with textContent and never includes local executable paths. */
+static BOOL write_url_component(FILE *f, const WCHAR *value) {
+    char utf8[1024];
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, -1,
+                             utf8, sizeof(utf8), NULL, NULL)) return FALSE;
+    for (const unsigned char *p = (const unsigned char *)utf8; *p; ++p) {
+        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+            (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' ||
+            *p == '.' || *p == '~') {
+            if (fputc(*p, f) == EOF) return FALSE;
+        } else if (fprintf(f, "%%%02X", (unsigned)*p) < 0) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
 
-    FILE *f = _wfopen(g_html_path, L"wb");
-    if (!f) return;
-    fprintf(f,
+/* The daemon also expects a host name, not a full URL, and uses HTTPS/443. */
+static BOOL is_server_hostname(const WCHAR *server) {
+    if (!*server) return FALSE;
+    for (const WCHAR *p = server; *p; ++p) {
+        if (!((*p >= L'a' && *p <= L'z') || (*p >= L'A' && *p <= L'Z') ||
+              (*p >= L'0' && *p <= L'9') || *p == L'.' || *p == L'-')) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL generate_wake_html(const WCHAR *path, const WCHAR *server,
+                               const WCHAR *topic, WCHAR *apps) {
+    if (!is_server_hostname(server)) return FALSE;
+    FILE *f = _wfopen(path, L"wb");
+    if (!f) return FALSE;
+    fputs(
         "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<title>WakeGuard 远程唤醒</title>"
         "<style>body{font-family:sans-serif;max-width:420px;margin:40px auto;padding:0 16px;text-align:center}"
-        "button{width:100%%;padding:16px;font-size:18px;margin:10px 0;border:0;border-radius:10px;background:#2563eb;color:#fff;cursor:pointer}"
-        "#msg{margin-top:16px;color:#555}</style></head><body>"
-        "<h2>远程唤醒</h2>"
-        "<button onclick=\"send('uu')\">启动 UU 远程</button>"
-        "<div id=\"msg\"></div>"
-        "<script>function send(cmd){document.getElementById('msg').innerText='发送中...';"
-        "fetch('https://ntfy.sh/%s',{method:'POST',body:cmd})"
-        ".then(r=>document.getElementById('msg').innerText=r.ok?'已发送: '+cmd:'发送失败')"
-        ".catch(()=>document.getElementById('msg').innerText='网络错误');}</script>"
-        "</body></html>", topic_u8);
-    fclose(f);
+        "button{width:100%;padding:16px;font-size:18px;margin:10px 0;border:0;border-radius:10px;background:#2563eb;color:#fff;cursor:pointer}"
+        "#msg{margin-top:16px;min-height:1.5em}</style></head><body>"
+        "<h2>远程唤醒</h2><main id=\"apps\" data-url=\"https://", f);
+    /* Server is limited to hostname characters, and the topic is a single URL segment. */
+    for (const WCHAR *p = server; *p; ++p) fputc((char)*p, f);
+    fputc('/', f);
+    BOOL ok = write_url_component(f, topic);
+    fputs("\">", f);
+
+    BOOL has_apps = FALSE;
+    for (WCHAR *entry = apps; ok && *entry; entry += wcslen(entry) + 1) {
+        WCHAR *sep = wcschr(entry, L'=');
+        if (!sep || !sep[1]) continue;
+        *sep = L'\0';
+        fputs("<button type=\"button\" data-command=\"", f);
+        ok = write_url_component(f, entry);
+        fputs("\"></button>", f);
+        *sep = L'=';
+        has_apps = TRUE;
+    }
+    if (!has_apps) fputs("<p>没有配置可启动的程序。</p>", f);
+
+    fputs(
+        "</main><div id=\"msg\" role=\"status\"></div>"
+        "<script>const apps=document.getElementById('apps'),msg=document.getElementById('msg');"
+        "for(const button of apps.querySelectorAll('button')){"
+        "const cmd=decodeURIComponent(button.dataset.command);"
+        "button.textContent='启动 '+cmd;"
+        "button.addEventListener('click',async()=>{"
+        "button.disabled=true;msg.textContent='发送中...';"
+        "try{const r=await fetch(apps.dataset.url,{method:'POST',body:cmd});"
+        "msg.textContent=r.ok?'已发送: '+cmd:'发送失败';}"
+        "catch{msg.textContent='网络错误';}finally{button.disabled=false;}"
+        "});}</script></body></html>", f);
+    if (ferror(f)) ok = FALSE;
+    if (fclose(f) != 0) ok = FALSE;
+    return ok;
 }
 
-static void save_ini_from_ui(void) {
+static BOOL ini_space(WCHAR ch) {
+    return ch == L' ' || ch == L'\t';
+}
+
+/* Convert editable lines to the double-NUL-terminated Win32 INI section format. */
+static BOOL build_apps_section(WCHAR *lines, WCHAR *section) {
+    WCHAR *dst = section;
+    for (WCHAR *line = lines; *line;) {
+        WCHAR *end = line + wcscspn(line, L"\r\n");
+        WCHAR *next = end + wcsspn(end, L"\r\n");
+        while (line < end && ini_space(*line)) ++line;
+        if (line < end && *line != L';') {
+            WCHAR *eq = line;
+            while (eq < end && *eq != L'=') ++eq;
+            if (eq == end || *line == L'[') return FALSE;
+            WCHAR *key_end = eq;
+            while (key_end > line && ini_space(key_end[-1])) --key_end;
+            if (key_end == line) return FALSE;
+            int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, line,
+                                            (int)(key_end - line), NULL, 0, NULL, NULL);
+            if (bytes <= 0 || bytes > 255) return FALSE;
+
+            /* Windows INI key lookup is case-insensitive. Reject ambiguous entries. */
+            for (const WCHAR *p = section; p < dst; p += wcslen(p) + 1) {
+                int len = (int)(wcschr(p, L'=') - p);
+                if (CompareStringOrdinal(line, (int)(key_end - line), p, len, TRUE)
+                        == CSTR_EQUAL) return FALSE;
+            }
+            while (line < key_end) *dst++ = *line++;
+            *dst++ = L'=';
+            WCHAR *value = eq + 1;
+            while (value < end && ini_space(*value)) ++value;
+            while (end > value && ini_space(end[-1])) --end;
+            while (value < end) *dst++ = *value++;
+            *dst++ = L'\0';
+        }
+        line = next;
+    }
+    *dst++ = L'\0';
+    if (dst == section + 1) *dst = L'\0';
+    return TRUE;
+}
+
+static BOOL make_temp_path(WCHAR *path) {
+    WCHAR dir[MAX_PATH];
+    wcscpy(dir, g_ini_path);
+    WCHAR *slash = wcsrchr(dir, L'\\');
+    if (!slash) return FALSE;
+    slash[1] = L'\0';
+    return GetTempFileNameW(dir, L"wgc", 0, path) != 0;
+}
+
+static BOOL save_config(const WCHAR *topic, WCHAR *lines, const WCHAR **error) {
+    WCHAR section[8193] = {0};
+    WCHAR ini_tmp[MAX_PATH] = {0}, html_tmp[MAX_PATH] = {0};
+    WCHAR server[256];
+    *error = L"无法写入配置或生成 wake.html。请检查程序目录是否可写。";
+
+    if (!topic[0] || wcspbrk(topic, L" \t\r\n")) {
+        *error = L"Topic 不能为空，也不能包含空白字符。";
+        goto fail;
+    }
+    if (!build_apps_section(lines, section)) {
+        *error = L"请按“指令名=程序路径”填写白名单，指令名不能为空、过长或重复。";
+        goto fail;
+    }
+    if (!make_temp_path(ini_tmp) || !make_temp_path(html_tmp)) goto fail;
+    if (file_exists(g_ini_path)) {
+        if (!CopyFileW(g_ini_path, ini_tmp, FALSE)) goto fail;
+    } else {
+        /* The Win32 Unicode profile API requires a UTF-16 BOM for new INIs. */
+        FILE *f = _wfopen(ini_tmp, L"wb");
+        if (!f) goto fail;
+        static const WCHAR defaults[] = L"\xFEFF[config]\r\nserver=ntfy.sh\r\ninterval=15\r\n";
+        size_t len = sizeof(defaults) / sizeof(defaults[0]) - 1;
+        BOOL ok = fwrite(defaults, sizeof(WCHAR), len, f) == len;
+        if (fclose(f) != 0 || !ok) goto fail;
+    }
+    GetPrivateProfileStringW(L"config", L"server", L"ntfy.sh", server, 256, ini_tmp);
+    if (!is_server_hostname(server)) {
+        *error = L"server 应填写 ntfy 的主机名，不含 https://、端口或路径。";
+        goto fail;
+    }
+    if (!WritePrivateProfileStringW(L"config", L"topic", topic, ini_tmp) ||
+        !WritePrivateProfileSectionW(L"apps", section, ini_tmp)) goto fail;
+    WritePrivateProfileStringW(NULL, NULL, NULL, ini_tmp);
+
+    /* Read the persisted list so HTML reflects exactly what the daemon can see. */
+    WCHAR saved_apps[8193] = {0};
+    DWORD n = GetPrivateProfileSectionW(L"apps", saved_apps, 8193, ini_tmp);
+    if (n >= 8191 || !generate_wake_html(html_tmp, server, topic, saved_apps)) goto fail;
+
+    if (!MoveFileExW(ini_tmp, g_ini_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        goto fail;
+    ini_tmp[0] = L'\0';
+    WritePrivateProfileStringW(NULL, NULL, NULL, g_ini_path);
+    if (!MoveFileExW(html_tmp, g_html_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        *error = L"配置已保存，但无法替换 wake.html。请检查该文件是否可写。";
+        goto fail;
+    }
+    return TRUE;
+
+fail:
+    if (ini_tmp[0]) DeleteFileW(ini_tmp);
+    if (html_tmp[0]) DeleteFileW(html_tmp);
+    return FALSE;
+}
+
+static BOOL save_ini_from_ui(HWND hwnd) {
     WCHAR topic[256] = {0};
-    GetWindowTextW(g_hTopic, topic, 256);
-
-    WCHAR apps_buf[4096] = {0};
-    GetWindowTextW(g_hApps, apps_buf, 4096);
-
-    FILE *f = _wfopen(g_ini_path, L"wb");
-    if (!f) return;
-
-    char topic_u8[256];
-    WideCharToMultiByte(CP_UTF8, 0, topic, -1, topic_u8, sizeof(topic_u8), NULL, NULL);
-    fprintf(f, "[config]\r\ntopic=%s\r\ninterval=15\r\nserver=ntfy.sh\r\n\r\n[apps]\r\n", topic_u8);
-
-    char apps_u8[8192];
-    WideCharToMultiByte(CP_UTF8, 0, apps_buf, -1, apps_u8, sizeof(apps_u8), NULL, NULL);
-    fprintf(f, "%s\r\n", apps_u8);
-    fclose(f);
-
-    generate_wake_html(topic);
-    BOOL chk = (SendMessageW(g_hStartup, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    set_startup(chk);
+    WCHAR lines[8192] = {0};
+    const WCHAR *error;
+    if (GetWindowTextLengthW(g_hTopic) >= 256 ||
+        GetWindowTextLengthW(g_hApps) >= 8192) {
+        error = L"Topic 或程序白名单过长，无法保存。";
+    } else {
+        GetWindowTextW(g_hTopic, topic, 256);
+        GetWindowTextW(g_hApps, lines, 8192);
+        if (save_config(topic, lines, &error)) {
+            set_startup(SendMessageW(g_hStartup, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            return TRUE;
+        }
+    }
+    MessageBoxW(hwnd, error, L"WakeGuard", MB_OK | MB_ICONERROR);
+    return FALSE;
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -338,18 +495,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (g_topic[0] == L'\0') gen_random_topic(g_topic, 256);
         SetWindowTextW(g_hTopic, g_topic);
 
-        WCHAR apps_init[4096] = L"uu=C:\\Program Files\\Netease\\GameViewer\\GameViewer.exe";
-        if (file_exists(g_ini_path)) {
-            WCHAR sec[4096] = {0};
-            DWORD n = GetPrivateProfileSectionW(L"apps", sec, 4096, g_ini_path);
-            if (n > 0) {
-                apps_init[0] = L'\0';
-                WCHAR *p = sec;
-                while (*p) {
-                    if (apps_init[0] != L'\0') wcscat(apps_init, L"\r\n");
-                    wcscat(apps_init, p);
-                    p += wcslen(p) + 1;
+        WCHAR apps_init[8192] = L"";
+        if (!file_exists(g_ini_path)) {
+            wcscpy(apps_init, L"uu=C:\\Program Files\\Netease\\GameViewer\\GameViewer.exe");
+        } else {
+            WCHAR sec[8192] = {0};
+            DWORD n = GetPrivateProfileSectionW(L"apps", sec, 8192, g_ini_path);
+            size_t used = 0;
+            for (const WCHAR *p = sec; *p; p += wcslen(p) + 1) {
+                size_t len = wcslen(p);
+                if (used + len + 3 > 8192) {
+                    n = 8190;
+                    break;
                 }
+                if (used) {
+                    apps_init[used++] = L'\r';
+                    apps_init[used++] = L'\n';
+                }
+                wcscpy(apps_init + used, p);
+                used += len;
+            }
+            if (n >= 8190) {
+                MessageBoxW(hwnd, L"程序白名单过长，请先编辑 wake_guard.ini。",
+                            L"WakeGuard", MB_OK | MB_ICONERROR);
+                return -1;
             }
         }
         SetWindowTextW(g_hApps, apps_init);
@@ -374,23 +543,47 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ofn.nMaxFile = MAX_PATH;
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
             if (GetOpenFileNameW(&ofn)) {
-                WCHAR cur[4096] = {0};
-                GetWindowTextW(g_hApps, cur, 4096);
-                if (cur[0] != L'\0') wcscat(cur, L"\r\n");
-                wcscat(cur, L"app=");
+                WCHAR cur[8192] = {0};
+                int len = GetWindowTextLengthW(g_hApps);
+                if (len < 0 || (size_t)len + wcslen(file) + 16 >= 8192) {
+                    MessageBoxW(hwnd, L"程序白名单过长。", L"WakeGuard", MB_OK | MB_ICONERROR);
+                    break;
+                }
+                GetWindowTextW(g_hApps, cur, 8192);
+                WCHAR base[16] = L"app";
+                WCHAR section[8193] = {0};
+                if (!build_apps_section(cur, section)) {
+                    MessageBoxW(hwnd, L"请先修正现有白名单。", L"WakeGuard", MB_OK | MB_ICONERROR);
+                    break;
+                }
+                for (unsigned i = 2; ; ++i) {
+                    BOOL found = FALSE;
+                    for (const WCHAR *p = section; *p; p += wcslen(p) + 1) {
+                        int k = (int)(wcschr(p, L'=') - p);
+                        if (CompareStringOrdinal(base, (int)wcslen(base), p, k, TRUE) == CSTR_EQUAL) {
+                            found = TRUE;
+                            break;
+                        }
+                    }
+                    if (!found) break;
+                    swprintf(base, sizeof(base) / sizeof(*base), L"app%u", i);
+                }
+                if (cur[0]) wcscat(cur, L"\r\n");
+                wcscat(cur, base);
+                wcscat(cur, L"=");
                 wcscat(cur, file);
                 SetWindowTextW(g_hApps, cur);
             }
             break;
         }
         case IDC_SAVE_START:
-            save_ini_from_ui();
+            if (!save_ini_from_ui(hwnd)) break;
             ShellExecuteW(NULL, L"open", g_exe_path, L"--daemon", NULL, SW_HIDE);
             MessageBoxW(hwnd, L"已保存配置、生成 wake.html，并在后台静默启动。", L"WakeGuard", MB_OK | MB_ICONINFORMATION);
             DestroyWindow(hwnd);
             break;
         case IDC_GEN_HTML:
-            save_ini_from_ui();
+            if (!save_ini_from_ui(hwnd)) break;
             ShellExecuteW(NULL, L"open", g_html_path, NULL, NULL, SW_SHOWNORMAL);
             break;
         }
@@ -424,6 +617,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                               CW_USEDEFAULT, CW_USEDEFAULT, 424, 345,
                               NULL, NULL, hInstance, NULL);
+    if (!hwnd) return 1;
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
 
